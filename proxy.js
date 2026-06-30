@@ -68,13 +68,57 @@ function translateRequest(responsesBody) {
     delete chatBody.max_output_tokens;
   }
 
+  // Transform tools from Responses API format to Chat Completions format
+  // Responses API: { type, name, description, parameters }
+  // Chat Completions: { type, function: { name, description, parameters } }
+  // Also filter out non-function tool types (namespace, web_search, etc.)
+  if (chatBody.tools && Array.isArray(chatBody.tools)) {
+    chatBody.tools = chatBody.tools
+      .filter(t => !t.type || t.type === "function")
+      .map(t => {
+        if (t.function) return t;
+        return {
+          type: "function",
+          function: {
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters || {}
+          }
+        };
+      });
+  }
+
+  // Transform tool_choice if present
+  if (chatBody.tool_choice && typeof chatBody.tool_choice === "object") {
+    // Responses API might have { type: "function", name: "..." }
+    // Chat Completions expects { type: "function", function: { name: "..." } }
+    if (chatBody.tool_choice.type === "function" && chatBody.tool_choice.name) {
+      chatBody.tool_choice = {
+        type: "function",
+        function: { name: chatBody.tool_choice.name }
+      };
+    }
+  }
+
   const messages = [];
   if (responsesBody.instructions) {
     messages.push({ role: "system", content: responsesBody.instructions });
   }
   if (responsesBody.input) {
     for (const item of responsesBody.input) {
-      const msg = { role: item.role, content: item.content };
+      let role = item.role;
+      if (role === "developer") role = "system";
+      let content = item.content;
+      if (Array.isArray(content)) {
+        content = content.map(c => ({
+          ...c,
+          type: c.type === "input_text" ? "text" : c.type
+        }));
+        if (content.length === 1 && content[0].text !== undefined) {
+          content = content[0].text;
+        }
+      }
+      const msg = { role, content };
       if (item.name) msg.name = item.name;
       if (item.tool_calls) msg.tool_calls = item.tool_calls;
       if (item.tool_call_id) msg.tool_call_id = item.tool_call_id;
@@ -123,7 +167,17 @@ function translateNonStreamResponse(chatJson) {
     status: "completed",
     model: chatJson.model,
     output: items,
-    usage: chatJson.usage || null
+    usage: chatJson.usage ? {
+      input_tokens: chatJson.usage.prompt_tokens || 0,
+      output_tokens: chatJson.usage.completion_tokens || 0,
+      total_tokens: chatJson.usage.total_tokens || 0,
+      input_tokens_details: { cached_tokens: chatJson.usage.prompt_cache_hit_tokens || 0 },
+      output_tokens_details: { reasoning_tokens: chatJson.usage.reasoning_tokens || 0 }
+    } : {
+      input_tokens: 0,
+      output_tokens: 0,
+      total_tokens: 0
+    }
   };
 }
 
@@ -132,6 +186,7 @@ function translateStreamResponse(clientRes, proxyRes) {
   let respId = "resp_" + Date.now();
   let modelName = "";
   let started = false;
+  let itemStarted = false;
   let toolCalls = [];
   let contentParts = [];
   let msgIdx = 0;
@@ -155,13 +210,19 @@ function translateStreamResponse(clientRes, proxyRes) {
       if (data === "[DONE]") {
         const output = [];
         if (contentParts.length > 0) {
-          output.push({
+          const msgItem = {
             id: "msg_" + respId,
             type: "message",
             role: "assistant",
             status: "completed",
             content: [{ type: "output_text", text: contentParts.join(""), annotations: [] }]
-          });
+          };
+          // Emit done events before completed
+          clientRes.write(`event: response.content_part.done\n`);
+          clientRes.write(`data: {"type":"response.content_part.done","item_id":"msg_${respId}","output_index":${msgIdx},"content_index":0,"part":{"type":"output_text","text":"${contentParts.join("").replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n")}","annotations":[]}}\n\n`);
+          clientRes.write(`event: response.output_item.done\n`);
+          clientRes.write(`data: {"type":"response.output_item.done","item":${JSON.stringify(msgItem)},"output_index":${msgIdx}}\n\n`);
+          output.push(msgItem);
         }
         for (const tc of toolCalls) {
           output.push({
@@ -189,6 +250,14 @@ function translateStreamResponse(clientRes, proxyRes) {
 
         const delta = (chunk.choices && chunk.choices[0]?.delta) || {};
         if (delta.content) {
+          if (!itemStarted) {
+            itemStarted = true;
+            // Announce the output item and content part
+            clientRes.write(`event: response.output_item.added\n`);
+            clientRes.write(`data: {"type":"response.output_item.added","item":{"id":"msg_${respId}","type":"message","role":"assistant","status":"in_progress","content":[]},"output_index":${msgIdx}}\n\n`);
+            clientRes.write(`event: response.content_part.added\n`);
+            clientRes.write(`data: {"type":"response.content_part.added","item_id":"msg_${respId}","output_index":${msgIdx},"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}\n\n`);
+          }
           contentParts.push(delta.content);
           const esc = delta.content.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r");
           clientRes.write(`event: response.output_text.delta\n`);
@@ -245,7 +314,43 @@ function proxyRequest(clientReq, clientRes, bodyStr) {
         clientRes.end(JSON.stringify({ error: { message: "Model fetch error: " + err.message } }));
         return;
       }
-      proxyNonStream(clientRes, proxyRes);
+      let chunks = [];
+      proxyRes.on("data", (c) => chunks.push(c));
+      proxyRes.on("end", () => {
+        const raw = Buffer.concat(chunks).toString();
+        if (proxyRes.statusCode === 200) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.data && !parsed.models) {
+              parsed.models = parsed.data;
+              delete parsed.data;
+            }
+            if (parsed.models) {
+              parsed.models = parsed.models.map(m => ({
+                ...m,
+                slug: m.slug || m.id,
+                display_name: m.display_name || m.id,
+                visibility: m.visibility || "list",
+                capabilities: m.capabilities || {},
+                supported_reasoning_levels: m.supported_reasoning_levels || [],
+                supported_in_api: m.supported_in_api !== undefined ? m.supported_in_api : true,
+                shell_type: m.shell_type || "unified_exec",
+                type: m.type || "chat",
+                priority: m.priority || 1,
+                base_instructions: m.base_instructions || ""
+              }));
+            }
+            clientRes.writeHead(200, { "Content-Type": "application/json" });
+            clientRes.end(JSON.stringify(parsed));
+          } catch (e) {
+            clientRes.writeHead(200, { "Content-Type": "application/json" });
+            clientRes.end(raw);
+          }
+        } else {
+          clientRes.writeHead(proxyRes.statusCode, { "Content-Type": "application/json" });
+          clientRes.end(raw);
+        }
+      });
     });
     return;
   }
@@ -258,6 +363,9 @@ function proxyRequest(clientReq, clientRes, bodyStr) {
       clientRes.end(JSON.stringify({ error: { message: "Bad request body" } }));
       return;
     }
+
+    // Dump request for debugging
+    // require("fs").appendFileSync(...);
 
     const isStream = reqBody.stream === true;
     const translated = translateRequest(reqBody);

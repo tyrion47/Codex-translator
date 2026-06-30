@@ -1,2 +1,6 @@
 node_modules/
 *.log
+*.bat
+*.ps1
+request-dump.json
+stream-*.log
